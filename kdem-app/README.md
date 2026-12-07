@@ -892,3 +892,106 @@ and the dashboard numbers are identical after a round trip) and 42 draft and
 notes tests (a blank form is not a draft, any typed field is, drafts survive
 and restore, saving clears them, blocked storage does not crash, an open form
 blocks the re-render, and all 16 standard notes are present in order).
+
+---
+
+## Build 11 — the egress outage, and the sync rewrite that fixes it
+
+### What happened
+
+The app went offline with:
+
+> Service for this project is restricted due to the following violations:
+> exceed_egress_quota.
+
+That is Supabase cutting the project off for exceeding the free plan's
+bandwidth allowance. **The cause was in this app's sync design, not in anything
+the team did.**
+
+The loader re-downloaded *every* startup:
+
+- on a timer every 3 minutes,
+- again each time anyone switched back to the browser tab,
+- and again on every reconnect.
+
+At 1,126 rows averaging 1,730 bytes of JSON, one refresh is **1.86 MB**. Across
+six people with the tab open through the working day that is roughly
+**1.7 GB a day** — against a 5 GB monthly allowance. It exhausted the quota in
+under three days, every cycle.
+
+The background tabs were the worst of it: a tab nobody was looking at still
+pulled 1.86 MB every three minutes.
+
+### The fix: fetch what changed, not everything
+
+A full download now happens only on a genuinely first load, or when the row
+count disagrees with the server. Everything else is a delta — "rows changed
+since this timestamp" — which is normally an empty array.
+
+Deletions cannot appear in a delta, so a HEAD count request (headers only, no
+rows) guards against drift and triggers a full reload if it finds any.
+
+Also changed:
+
+- The cache now stores each row's `updated_at` and a sync watermark, so
+  reopening a tab resumes with a delta instead of a fresh 1.86 MB pull.
+- The safety-net poll went from 3 minutes to 10, **and does not run at all
+  while the tab is in the background.**
+- Realtime still pushes every change instantly; the poll only covers a missed
+  message.
+
+Measured in tests against a simulated 1,126-row table:
+
+| | before | after |
+|---|---|---|
+| First load | 1.86 MB | 1.86 MB (unchanged) |
+| Refresh, nothing changed | 1.86 MB | **122 bytes** |
+| One startup edited | 1.86 MB | **318 bytes** |
+| Reopening a tab | 1.86 MB | **122 bytes** |
+| Projected monthly egress | **12.3 GB** | **0.26 GB** |
+
+That is roughly a 16,000× reduction on an idle refresh, and it brings the
+project back inside the free tier with plenty of headroom.
+
+### Two things the outage exposed
+
+**The app lied about being connected.** When the API was cut off it fell back
+to the browser cache and kept showing "Live" — so the dashboard displayed
+figures from days earlier with nothing to say they were stale. That is the
+"numbers look different" problem.
+
+There are now three states. **Live** (green) means connected. **Offline**
+(red) means you are looking at a saved copy, with a banner saying how old it
+is and why — including, in plain words, when the cause is the Supabase data
+limit. A greyed dot means still connecting.
+
+**Saving silently did nothing.** With the database unreachable, `writeStartup`
+wrote to memory, returned success, and the app said "Changes saved". The edit
+was gone on the next refresh. It now refuses and says so:
+*"Not connected — this was NOT saved."*
+
+### Nothing was lost
+
+Checked directly against the database: 1,126 startups, every one with a name,
+writes recorded up to 4 December when the service was cut off. No corruption,
+nothing missing. Current standing: 699 Called, 335 No Response, 49 Not Called,
+33 Not Reachable, 6 Wrong Number, 4 Call Back Later.
+
+### Restoring service
+
+Supabase → the project → Settings → Billing. Either wait for the quota to
+reset on the billing date, or upgrade. With this build the free tier should be
+enough; if you upgrade anyway, Pro includes 250 GB.
+
+### Tests
+
+**96 passing** — 21 new sync tests that measure the bytes actually transferred
+(idle refresh under 1 KB, one-row delta a few hundred bytes, deletions still
+detected, a hidden tab transferring nothing, a quota error surfaced rather than
+swallowed) and 75 covering the invariants from earlier builds: duplicate rules,
+district and cluster mapping, export-to-dashboard parity, round-trip fidelity,
+placeholder-safe import matching, drafts, and the action-notes list.
+
+The earlier suites were rebuilt from scratch for this build after the working
+container was reset, so they are a fresh implementation of the same checks
+rather than the original files.

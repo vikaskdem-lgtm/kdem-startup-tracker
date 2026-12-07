@@ -239,6 +239,7 @@ nav#side .navbtn.on::before{content:"";position:absolute;left:0;top:7px;bottom:7
 
 .livedot{width:8px;height:8px;border-radius:50%;background:var(--warn);display:inline-block;flex:none}
 .livedot.on{background:#4ade80;box-shadow:0 0 0 3px rgba(74,222,128,.22)}
+.livedot.stale{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.22)}
 .livetxt{font-size:11px;opacity:.85}
 
 .inline-sel{font-size:11.5px;padding:3px 6px;border-radius:999px;border:1px solid var(--line);background:var(--surface);max-width:140px;font-weight:600;cursor:pointer}
@@ -311,6 +312,7 @@ const S = {
   startups: SEED.map(x=>({...x})),
   view: (location.hash||'#dashboard').slice(1),
   db:null, user:null, dbReady:false, canWrite:false, me:null, meName:'',
+  online:true, cacheAt:0, lastErr:'',
   filters:{q:'',cluster:[],skReg:[],appStage:[],priority:[],callStatus:[]},
   page:1, busy:false, lastImport:null, importBatches:[], _dupGroups:null,
   sort:{key:'name',dir:1},
@@ -599,14 +601,60 @@ function renderWho(){
   w.append(el('span',{class:'rolechip'},role));
   const nm=S.meName||(isAdmin?ADMIN_NAME:'');
   if(nm) w.append(el('span',{},nm));
-  w.append(el('span',{class:'livedot'+(S.dbReady?' on':''),title:S.dbReady?'Live — changes appear for everyone instantly':'Connecting…'}));
-  w.append(el('span',{class:'livetxt'},S.dbReady?'Live':'…'));
+  // Three states, not two. "Offline" used to be shown as "Live" while the
+  // app quietly served figures from a cache that could be days old.
+  const st=connState();
+  w.append(el('span',{class:'livedot'+(st.cls?(' '+st.cls):''),title:st.title}));
+  w.append(el('span',{class:'livetxt'},st.label));
 }
 
+/* The sync layer reports its state here rather than the app guessing. */
+window.__setLive=function(on,why){
+  const was=S.online;
+  S.online=!!on;
+  if(!on&&why)S.lastErr=why;
+  if(on)S.lastErr='';
+  if(was!==S.online){ renderWho(); if(!hasOpenForm())renderMain(); }
+  else renderWho();
+};
+window.__setCacheAge=function(ms){ S.cacheAt=ms||0; };
+
+/* How old is what you are looking at? */
+function ageText(ms){
+  if(!ms)return '';
+  const s=Math.max(0,Math.round((Date.now()-ms)/1000));
+  if(s<90)return 'just now';
+  const m=Math.round(s/60); if(m<90)return m+' minute'+(m===1?'':'s')+' ago';
+  const h=Math.round(m/60); if(h<36)return h+' hour'+(h===1?'':'s')+' ago';
+  return Math.round(h/24)+' day'+(Math.round(h/24)===1?'':'s')+' ago';
+}
+function connState(){
+  if(S.online&&S.dbReady)
+    return {cls:'on',label:'Live',title:'Live — changes appear for everyone instantly'};
+  if(S.startups&&S.startups.length)
+    return {cls:'stale',label:'Offline',
+            title:'Not connected. Showing the copy saved in this browser'+
+                  (S.cacheAt?(' from '+ageText(S.cacheAt)):'')+'.'};
+  return {cls:'',label:'…',title:'Connecting…'};
+}
 /* ---------- MAIN ROUTER ---------- */
 function renderMain(){
   const m=$('#main');m.innerHTML='';
-  if(!S.dbReady){
+  if(!S.online&&S.startups&&S.startups.length){
+    // Say so loudly. Silently showing stale numbers is how a quota outage
+    // turned into "the dashboard figures are wrong".
+    const b=el('div',{class:'banner err'});
+    b.append(el('b',{},'Not connected — these numbers are out of date. '));
+    b.append(document.createTextNode(
+      'You are seeing the copy saved in this browser'+
+      (S.cacheAt?(' from '+ageText(S.cacheAt)):'')+
+      '. Nothing you change now will be saved. '+
+      (S.lastErr?('Reason: '+S.lastErr+' '):'')));
+    const rb=el('button',{class:'btn sec sm',style:'margin-left:6px'},'Try again');
+    rb.addEventListener('click',function(){location.reload();});
+    b.append(rb);
+    m.append(b);
+  } else if(!S.dbReady){
     m.append(el('div',{class:'banner info'},'Connecting to the live database…'));
   } else if(!S.canWrite){
     m.append(el('div',{class:'banner warn'},'You have view access. Ask the owner to grant you Editor access to add or change records.'));
@@ -1870,8 +1918,14 @@ function applyLocal(r){            // keep the on-screen copy in step immediatel
 }
 function removeLocal(id){S.startups=S.startups.filter(x=>x.id!==id);}
 async function writeStartup(r){
+  // Offline used to return true after writing to memory only: the app said
+  // "Changes saved" and the work was gone on refresh. Refuse instead.
+  if(!S.online&&S.dbReady===false&&S.startups&&S.startups.length){
+    toast('Not connected — this was NOT saved. Reconnect and try again.');
+    return false;
+  }
   if(!S.db||!S.canWrite){
-    if(!S.dbReady){applyLocal(r);return true;}
+    if(!S.dbReady){applyLocal(r);return true;}   // local demo mode, no database configured
     toast('You have view-only access');return false;
   }
   try{
@@ -3128,18 +3182,23 @@ window.__startApp=boot;
         // browser and paint them immediately, then refresh from the server in
         // the background. Storage is per-browser and may be blocked, so every
         // read and write is guarded.
-        const CKEY='kdem_rows_v1';
+        // v2 also stores each row's updated_at and the sync watermark, so a
+        // reopened tab can resume with a delta instead of a full download.
+        const CKEY='kdem_rows_v2';
+        let cacheAt=0;
         const readCache=function(){
           try{
             const s=localStorage.getItem(CKEY); if(!s)return null;
             const o=JSON.parse(s);
             if(!o||!Array.isArray(o.rows)||!o.rows.length)return null;
-            return o.rows;
+            cacheAt=o.at||0;
+            return {rows:o.rows,mark:o.mark||null};
           }catch(e){return null;}
         };
-        const writeCache=function(rows){
+        const writeCache=function(rows,mark){
           try{
-            const s=JSON.stringify({at:Date.now(),rows:rows});
+            cacheAt=Date.now();
+            const s=JSON.stringify({at:cacheAt,rows:rows,mark:mark||null});
             // keep well inside the ~5MB localStorage budget
             if(s.length<3000000)localStorage.setItem(CKEY,s);
             else localStorage.removeItem(CKEY);
@@ -3152,16 +3211,31 @@ window.__startApp=boot;
         const emitNow=function(){ clearTimeout(deb); fire(); };
 
         const seeded=readCache();
-        if(seeded){ cache=seeded; emitNow(); }
+        if(seeded){
+          cache=seeded.rows;
+          emitNow();
+          // tell the app how old this is, so it can say so rather than
+          // presenting days-old figures as current
+          try{ if(window.__setCacheAge)window.__setCacheAge(cacheAt); }catch(e){}
+        }
 
         // ---- loader --------------------------------------------------------
-        // Supabase caps any single response at 1000 rows. We ask for the row
-        // count first (index-only, cheap), then pull the remaining pages a few
-        // at a time in parallel instead of one after another. At 22k rows that
-        // is the difference between ~22 sequential round-trips and ~6 waves.
+        /* ---------- SYNC ----------
+           This used to re-download every startup every three minutes and
+           again on every tab refocus. At 1126 rows that is 1.86 MB a time;
+           across six people it came to roughly 1.7 GB a day and exhausted the
+           Supabase egress quota in under three days, which took the whole
+           project offline.
+
+           Now a full download happens only when there is nothing cached or
+           the row count disagrees with the server. Everything else is a
+           delta: "give me rows changed since <watermark>", which is normally
+           an empty array of about 20 bytes. Deletions cannot show up in a
+           delta, so a HEAD count — headers only, no rows — guards against
+           drift and triggers a full reload when it finds any. */
         const PAGE=1000, CONC=4;
         const q=function(from){
-          return sb.from('startups').select('id,data')
+          return sb.from('startups').select('id,data,updated_at')
                    .order('updated_at',{ascending:false})
                    .order('id',{ascending:true})   // stable tiebreak: no gaps/dupes across pages
                    .range(from,from+PAGE-1);
@@ -3169,59 +3243,127 @@ window.__startApp=boot;
         // Declared before the loader because the loader's retry path reads them.
         let loading=false, retryIn=2000;
         let ch=null, retryT=null, dead=false;
-        const load=async function(){
+        let watermark=null;                       // newest updated_at we hold
+        // Resume from the cached watermark so a reopened tab syncs a delta
+        // rather than re-downloading every row.
+        if(seeded&&seeded.mark)watermark=seeded.mark;
+
+        /* Turn a Supabase error into something an operator can act on. The
+           egress-quota message in particular needs to be shown, not swallowed. */
+        const readableErr=function(e){
+          const m=String((e&&(e.message||e.error_description||e.hint))||'');
+          if(/exceed_egress_quota|egress/i.test(m))
+            return 'the Supabase monthly data limit has been reached — the project owner needs to upgrade the plan or wait for the quota to reset';
+          if(/restricted|violation/i.test(m))
+            return 'Supabase has restricted this project (check the billing page)';
+          if(/JWT|token|expired/i.test(m)) return 'your sign-in expired — reload the page';
+          if(/Failed to fetch|NetworkError|network/i.test(m)) return 'no internet connection';
+          return m.slice(0,160)||'connection problem';
+        };
+        const bumpWatermark=function(u){
+          if(!u)return;
+          if(!watermark||u>watermark)watermark=u;
+        };
+        const recomputeWatermark=function(){
+          watermark=null;
+          for(let i=0;i<cache.length;i++)bumpWatermark(cache[i].u);
+        };
+        const serverCount=async function(){
+          try{
+            // head:true sends no rows at all — just the count in a header.
+            const r=await sb.from('startups').select('id',{count:'exact',head:true});
+            return (typeof r.count==='number')?r.count:null;
+          }catch(e){ return null; }
+        };
+
+        const fullLoad=async function(){
+          let total=await serverCount();
+          const first=await q(0);
+          if(first.error){
+            if(err)err(mapErr(first.error));
+            markLive(false,readableErr(first.error));
+            scheduleRetry();
+            return false;
+          }
+          retryIn=2000;
+          const seen=Object.create(null); const all=[];
+          const push=function(list){
+            for(let i=0;i<list.length;i++){
+              const r=list[i];
+              if(seen[r.id])continue;
+              seen[r.id]=1; all.push({id:r.id,data:r.data,u:r.updated_at});
+            }
+          };
+          push(first.data||[]);
+          cache=all.slice(); emitNow();
+          const more=(total==null)?((first.data||[]).length===PAGE):(total>PAGE);
+          if(more){
+            if(total!=null){
+              const offs=[];
+              for(let f=PAGE;f<total;f+=PAGE)offs.push(f);
+              for(let i=0;i<offs.length;i+=CONC){
+                const got=await Promise.all(offs.slice(i,i+CONC).map(q));
+                for(let k=0;k<got.length;k++){ if(!got[k].error)push(got[k].data||[]); }
+                cache=all.slice(); emitNow();
+              }
+            }else{
+              let f=PAGE;
+              for(;;){
+                const r=await q(f);
+                if(r.error)break;
+                const batch=r.data||[]; push(batch);
+                cache=all.slice(); emitNow();
+                if(batch.length<PAGE)break;
+                f+=PAGE; if(f>60000)break;
+              }
+            }
+          }
+          cache=all; recomputeWatermark(); emitNow(); writeCache(cache,watermark);
+          markLive(true);
+          return true;
+        };
+
+        const deltaLoad=async function(){
+          // 1. anything changed since we last looked?
+          let changed=0;
+          for(let guard=0;guard<30;guard++){
+            const r=await sb.from('startups').select('id,data,updated_at')
+                            .gt('updated_at',watermark)
+                            .order('updated_at',{ascending:true})
+                            .limit(PAGE);
+            if(r.error){
+              if(err)err(mapErr(r.error));
+              markLive(false,readableErr(r.error));
+              scheduleRetry();
+              return false;
+            }
+            retryIn=2000;
+            const batch=r.data||[];
+            if(!batch.length)break;
+            for(let i=0;i<batch.length;i++){
+              const row={id:batch[i].id,data:batch[i].data,u:batch[i].updated_at};
+              bumpWatermark(row.u);
+              const j=cache.findIndex(function(x){return x.id===row.id;});
+              if(j<0)cache.unshift(row); else cache[j]=row;
+              changed++;
+            }
+            if(batch.length<PAGE)break;
+          }
+          // 2. a delta cannot reveal deletions, so check the count
+          const total=await serverCount();
+          if(total!=null&&total!==cache.length){
+            return await fullLoad();
+          }
+          if(changed){ emitNow(); writeCache(cache,watermark); }
+          markLive(true);
+          return true;
+        };
+
+        const load=async function(force){
           if(loading)return; loading=true;
           try{
-            let total=null;
-            try{
-              const r=await sb.from('startups').select('id',{count:'exact',head:true});
-              if(typeof r.count==='number')total=r.count;
-            }catch(e){}
-
-            const first=await q(0);
-            if(first.error){
-              // Do not give up: a dropped connection or an expired token used to
-              // leave the app stuck on "Connecting to the live database…".
-              if(err)err(mapErr(first.error));
-              scheduleRetry();
-              return;
-            }
-            retryIn=2000;                       // a good read resets the backoff
-            const seen=Object.create(null); const all=[];
-            const push=function(list){
-              for(let i=0;i<list.length;i++){
-                const r=list[i];
-                if(seen[r.id])continue;
-                seen[r.id]=1; all.push({id:r.id,data:r.data});
-              }
-            };
-            push(first.data||[]);
-            cache=all.slice(); emitNow();            // show page 1 the moment it lands
-
-            const more=(total==null) ? ((first.data||[]).length===PAGE) : (total>PAGE);
-            if(more){
-              if(total!=null){
-                const offs=[];
-                for(let f=PAGE;f<total;f+=PAGE)offs.push(f);
-                for(let i=0;i<offs.length;i+=CONC){
-                  const got=await Promise.all(offs.slice(i,i+CONC).map(q));
-                  for(let k=0;k<got.length;k++){ if(!got[k].error)push(got[k].data||[]); }
-                  cache=all.slice(); emitNow();
-                }
-              }else{
-                // no count available: fall back to sequential paging
-                let f=PAGE;
-                for(;;){
-                  const r=await q(f);
-                  if(r.error)break;
-                  const batch=r.data||[]; push(batch);
-                  cache=all.slice(); emitNow();
-                  if(batch.length<PAGE)break;
-                  f+=PAGE; if(f>60000)break;
-                }
-              }
-            }
-            cache=all; emitNow(); writeCache(all);
+            if(force||!cache.length||!watermark)return await fullLoad();
+            return await deltaLoad();
           }finally{ loading=false; }
         };
         load();
@@ -3232,13 +3374,15 @@ window.__startApp=boot;
            never resubscribed, so edits by other people silently stopped
            arriving while the dot still looked fine. Both now retry with a
            backoff, and the socket is rebuilt from scratch when it dies. */
-        function markLive(on){
+        function markLive(on,why){
           try{
-            if(window.__setLive)window.__setLive(!!on);
+            if(window.__setLive)window.__setLive(!!on,why||'');
           }catch(e){}
         }
         function scheduleRetry(){
           if(dead)return;
+          // Deliberately no markLive() here: whoever called us has already
+          // reported the state with a reason, and a bare call would blank it.
           clearTimeout(retryT);
           retryT=setTimeout(function(){ load(); resubscribe(); },retryIn);
           retryIn=Math.min(retryIn*2,60000);     // 2s, 4s, 8s … capped at a minute
@@ -3248,12 +3392,13 @@ window.__startApp=boot;
             if(p.eventType==='DELETE'){
               const id=p.old&&p.old.id; if(id)cache=cache.filter(function(r){return r.id!==id;});
             }else if(p.new&&p.new.id){
-              const row={id:p.new.id,data:p.new.data};
+              const row={id:p.new.id,data:p.new.data,u:p.new.updated_at};
+              bumpWatermark(row.u);
               const i=cache.findIndex(function(r){return r.id===row.id;});
               if(i<0)cache.unshift(row); else cache[i]=row;
             }
-            emit(); writeCache(cache);
-          }catch(e){clearTimeout(deb);deb=setTimeout(load,400);}
+            emit(); writeCache(cache,watermark);
+          }catch(e){ clearTimeout(deb); deb=setTimeout(load,400); }
         }
         function resubscribe(){
           if(dead)return;
@@ -3269,8 +3414,14 @@ window.__startApp=boot;
         }
         resubscribe();
 
-        // safety net: reconcile with the server every few minutes
-        const poll=setInterval(load,180000);
+        /* Safety net only — realtime already pushes every change, so this is
+           for the rare case where the socket is up but a message was missed.
+           It is a delta (normally an empty array), and it does not run while
+           the tab is in the background: six idle tabs polling all day is what
+           ran the egress quota down in the first place. */
+        const poll=setInterval(function(){
+          if(document.visibilityState==='visible')load();
+        },600000);
         // and whenever the operator comes back to the tab
         const onVis=function(){
           if(document.visibilityState==='visible'){
