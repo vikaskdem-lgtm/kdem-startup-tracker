@@ -995,3 +995,53 @@ placeholder-safe import matching, drafts, and the action-notes list.
 The earlier suites were rebuilt from scratch for this build after the working
 container was reset, so they are a fresh implementation of the same checks
 rather than the original files.
+---
+
+## Rebuilding from scratch
+
+How to recreate the database on an empty Supabase project, as done for the move
+from `wxmsxjkkpyrpqsxiavol` to `hgzuhefwlcorakiyrffo` (Mumbai, `ap-south-1`) on
+7 December 2026. Run each file in **Supabase → SQL Editor**, or with `psql -1`,
+in exactly this order:
+
+| # | File | What it does |
+|---|---|---|
+| 1 | `supabase/schema.sql` | Tables, generated columns, base indexes, the sign-up trigger, RLS on, realtime publication |
+| 2 | `supabase/03-performance.sql` | `startups_page_idx` and the call-status index |
+| 3 | `supabase/04-final-cleanup.sql` | Splits the write policies, drops redundant indexes, creates the empty `startups_backup_20261013`. **Run it only on an empty database.** It contains a `DELETE`, which deletes nothing when the table is empty |
+| 4 | `supabase/00-functions.sql` | `private.is_admin()`, `private.is_editor()`, and the function privileges. Its number is 00, but it must run after 04 and before 05 |
+| 5 | `supabase/05-harden.sql` | Points the policies at `private.is_editor()`, drops `public.is_editor()` |
+| 6 | `supabase/07-admin-delete.sql` | Delete is admin-only |
+| 7 | `supabase/01-table-grants.sql` | Table privileges for `anon`, `authenticated`, `service_role`. Newer projects do not grant these by default; without them every request fails with "permission denied" |
+
+**Never run** `seed.sql` or `02-call-status.sql` on a database that holds real
+data. `02-call-status.sql` rewrites the call status of every row.
+
+Expected result: 5 tables in `public` (including the empty backup table), 12
+policies, 3 functions (`handle_new_user`, `private.is_admin`, `private.is_editor`),
+10 indexes, RLS on every table, and `public.startups` in `supabase_realtime`.
+
+Then, outside SQL:
+
+- **Data API → Exposed schemas:** `public` only. Never add `private`; keeping the
+  helper functions off `/rest/v1/rpc` is the reason they live there.
+- **Data API → Max rows:** 1000. The app pages in steps of 1,000.
+- **Authentication → URL Configuration:** Site URL and redirect URLs set to the
+  Vercel address. Password-reset links are wrong without them, and nothing reports it.
+- **Vercel:** `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY`
+  (the legacy JWT keys; the app pins supabase-js 2.45.4). The service-role key
+  belongs only in Vercel, never in git.
+
+**Moving data between projects.** Copy `startups` with `pg_dump --data-only` /
+`pg_restore` so that `id`, `data`, `updated_at` and `updated_by` stay exactly as
+they were; `updated_at` is the delta-sync watermark. Copy `auth.users` and
+`auth.identities` with their password hashes, then set the token columns that
+are NULL to `''`: Supabase Auth cannot read NULL there and every sign-in fails
+with "Database error querying schema". Inserting users fires the sign-up
+trigger, which creates every profile as `viewer`; overwrite each profile by `id`
+from the source afterwards. Compare counts and a whole-record fingerprint
+(`md5` over `id`, the full `data`, `updated_at` and `updated_by`, ordered by
+`id`) on both projects before switching the app over.
+
+Any new SQL file that creates a table must include its own `GRANT` lines, for
+the same reason as `01-table-grants.sql`.
