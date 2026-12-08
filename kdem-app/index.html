@@ -1972,12 +1972,27 @@ async function loadConfig(){
   try{const ib=await S.db.doc('config/importBatches').get();
     if(ib.exists){const d=ib.data()||{};if(Array.isArray(d.list))S.importBatches=d.list;}
   }catch(e){}
-  try{const li=await S.db.doc('config/lastImport').get();
-    if(li.exists){const d=li.data()||{};if(d&&(d.created||d.prev))S.lastImport=d;}
-  }catch(e){}
+  // config/lastImport is NOT read here any more: see loadLastImport().
   try{const cs=await S.db.doc('config/customFields').get();
     if(cs.exists){const d=cs.data()||{};if(Array.isArray(d.fields))CUSTOM_FIELDS=d.fields;}
   }catch(e){}
+}
+/* config/lastImport keeps up to 600 full startup records so the last import
+   can be undone: 152,927 characters today, about 41 KB on the wire. Build 11
+   downloaded it on every page open although only the Import page uses it.
+   It is now fetched once, the first time someone opens Import / Update. */
+let _lastImportP=null;
+function loadLastImport(){
+  if(_lastImportP)return _lastImportP;
+  if(!S.db)return Promise.resolve();
+  _lastImportP=(async function(){
+    try{
+      const li=await S.db.doc('config/lastImport').get();
+      // never overwrite a newer value set by an import made in this tab meanwhile
+      if(li.exists&&!S.lastImport){const d=li.data()||{};if(d&&(d.created||d.prev))S.lastImport=d;}
+    }catch(e){ _lastImportP=null; }   // allow a retry next time the page is opened
+  })();
+  return _lastImportP;
 }
 async function saveConfig(){
   if(!S.db||!S.canWrite){toast('Editor access required');return false;}
@@ -2170,6 +2185,13 @@ function parseSheets(rawSheets){
   return {sheets, union, map};
 }
 function viewImport(m){
+  if(!S.lastImport&&S.db){
+    // first visit to this page: fetch the undo record, then redraw so the
+    // "Undo this import" banner appears; never redraw over a file being mapped
+    loadLastImport().then(function(){
+      if(S.view==='import'&&S.lastImport&&!S._imp&&!hasOpenForm())renderMain();
+    });
+  }
   m.append(el('div',{class:'page-h'},el('div',{},el('h1',{},'Import / Update'),el('p',{},'Upload any event sheet, Google-Form export or your own survey (.xlsx or .csv). Columns are matched for you — existing startups are updated, new ones added.'))));
   m.append(el('div',{class:'banner info'},'You do not need a fixed format. Upload the file as-is — every sheet is read, column headings are matched for you, and you confirm the matches before anything is saved. Rows are matched by Startup ID first (exact), then DPIIT number, email, and startup name.'));
   m.append(el('div',{class:'banner good'},'Round-trip: use Export Excel, send that file to KITS or your team to edit, then upload it back here. The Startup ID column makes every edit land on the right startup, and new rows typed at the bottom are added as new startups.'));
@@ -3184,25 +3206,91 @@ window.__startApp=boot;
         // read and write is guarded.
         // v2 also stores each row's updated_at and the sync watermark, so a
         // reopened tab can resume with a delta instead of a full download.
-        const CKEY='kdem_rows_v2';
+        // v3 (build 12) keeps the copy in IndexedDB. localStorage holds ~5 MB,
+        // so build 11 capped the copy at 3,000,000 characters. At 1,126
+        // startups it was already 2,592,620; past roughly 1,300 startups the
+        // copy stopped being saved and every page open became a full download.
+        // IndexedDB has no such cap. localStorage is only the fallback, with
+        // the old cap, for browsers where IndexedDB is unavailable.
+        const CKEY='kdem_rows_v2';                    // build-11 localStorage copy
+        const IDB_NAME='kdem', IDB_STORE='cache', IDB_KEY='rows_v3';
         let cacheAt=0;
-        const readCache=function(){
-          try{
-            const s=localStorage.getItem(CKEY); if(!s)return null;
-            const o=JSON.parse(s);
-            if(!o||!Array.isArray(o.rows)||!o.rows.length)return null;
-            cacheAt=o.at||0;
-            return {rows:o.rows,mark:o.mark||null};
-          }catch(e){return null;}
+        let idbP=null;
+        const idb=function(){
+          if(idbP)return idbP;
+          idbP=new Promise(function(res){
+            try{
+              if(!window.indexedDB)return res(null);
+              const rq=window.indexedDB.open(IDB_NAME,1);
+              rq.onupgradeneeded=function(){ try{rq.result.createObjectStore(IDB_STORE);}catch(e){} };
+              rq.onsuccess=function(){ res(rq.result); };
+              rq.onerror=function(){ res(null); };
+              rq.onblocked=function(){ res(null); };
+            }catch(e){ res(null); }
+          });
+          return idbP;
         };
-        const writeCache=function(rows,mark){
+        const idbGet=async function(){
+          const db=await idb(); if(!db)return undefined;
+          return new Promise(function(res){
+            try{
+              const rq=db.transaction(IDB_STORE,'readonly').objectStore(IDB_STORE).get(IDB_KEY);
+              rq.onsuccess=function(){ res(rq.result); };
+              rq.onerror=function(){ res(undefined); };
+            }catch(e){ res(undefined); }
+          });
+        };
+        const idbPut=async function(val){
+          const db=await idb(); if(!db)return false;
+          return new Promise(function(res){
+            try{
+              const tx=db.transaction(IDB_STORE,'readwrite');
+              tx.objectStore(IDB_STORE).put(val,IDB_KEY);
+              tx.oncomplete=function(){ res(true); };
+              tx.onerror=function(){ res(false); };
+              tx.onabort=function(){ res(false); };
+            }catch(e){ res(false); }
+          });
+        };
+        const parseCache=function(o){
+          if(!o||!Array.isArray(o.rows)||!o.rows.length)return null;
+          cacheAt=o.at||0;
+          return {rows:o.rows,mark:o.mark||null};
+        };
+        const readCache=async function(){
+          let hit=null;
+          try{ hit=parseCache(await idbGet()); }catch(e){}
+          if(hit)return hit;
+          // a browser coming from build 11 still has its copy in localStorage
           try{
-            cacheAt=Date.now();
-            const s=JSON.stringify({at:cacheAt,rows:rows,mark:mark||null});
-            // keep well inside the ~5MB localStorage budget
+            const s=localStorage.getItem(CKEY);
+            if(s){ const p=parseCache(JSON.parse(s)); if(p)p.legacy=true; return p; }
+          }catch(e){}
+          return null;
+        };
+        // `at` is when this data was last confirmed by the server. It drives
+        // the "out of date" banner, so a copy that is only being moved into
+        // IndexedDB keeps its old time instead of claiming to be fresh.
+        let dataAt=0;
+        const writeCacheNow=async function(){
+          if(dataAt)cacheAt=dataAt;
+          const rec={at:cacheAt,rows:cache,mark:watermark||null};
+          if(await idbPut(rec)){
+            try{ localStorage.removeItem(CKEY); }catch(e){}   // free the old 2.6 MB copy
+            return;
+          }
+          try{
+            const s=JSON.stringify(rec);
             if(s.length<3000000)localStorage.setItem(CKEY,s);
             else localStorage.removeItem(CKEY);
-          }catch(e){try{localStorage.removeItem(CKEY);}catch(e2){}}
+          }catch(e){ try{localStorage.removeItem(CKEY);}catch(e2){} }
+        };
+        // Debounced: an import by one person used to rewrite the whole ~2.6 MB
+        // copy once per row in every other open browser.
+        let cacheT=null;
+        const writeCache=function(){
+          clearTimeout(cacheT);
+          cacheT=setTimeout(function(){ writeCacheNow(); },1500);
         };
         const fire=function(){
           cb({empty:cache.length===0,docs:cache.map(function(r){return {id:r.id,data:function(){return r.data;}};})});
@@ -3210,14 +3298,10 @@ window.__startApp=boot;
         const emit=function(){ clearTimeout(deb); deb=setTimeout(fire,200); };
         const emitNow=function(){ clearTimeout(deb); fire(); };
 
-        const seeded=readCache();
-        if(seeded){
-          cache=seeded.rows;
-          emitNow();
-          // tell the app how old this is, so it can say so rather than
-          // presenting days-old figures as current
-          try{ if(window.__setCacheAge)window.__setCacheAge(cacheAt); }catch(e){}
-        }
+        // The saved copy is read asynchronously (see start() below); nothing
+        // syncs until it has been read, so a reopened tab never mistakes
+        // "not read yet" for "nothing cached" and downloads everything.
+        let ready=false;
 
         // ---- loader --------------------------------------------------------
         /* ---------- SYNC ----------
@@ -3241,12 +3325,12 @@ window.__startApp=boot;
                    .range(from,from+PAGE-1);
         };
         // Declared before the loader because the loader's retry path reads them.
-        let loading=false, retryIn=2000;
-        let ch=null, retryT=null, dead=false;
+        let loading=false, again=false, retryIn=2000;
+        let ch=null, retryT=null, firstT=null, dead=false;
+        let lastSyncAt=0;                         // when a load last succeeded
         let watermark=null;                       // newest updated_at we hold
-        // Resume from the cached watermark so a reopened tab syncs a delta
-        // rather than re-downloading every row.
-        if(seeded&&seeded.mark)watermark=seeded.mark;
+        // start() resumes from the cached watermark, so a reopened tab syncs a
+        // delta rather than re-downloading every row.
 
         /* Turn a Supabase error into something an operator can act on. The
            egress-quota message in particular needs to be shown, not swallowed. */
@@ -3319,6 +3403,7 @@ window.__startApp=boot;
             }
           }
           cache=all; recomputeWatermark(); emitNow(); writeCache(cache,watermark);
+          lastSyncAt=Date.now(); dataAt=lastSyncAt;
           markLive(true);
           return true;
         };
@@ -3355,18 +3440,26 @@ window.__startApp=boot;
             return await fullLoad();
           }
           if(changed){ emitNow(); writeCache(cache,watermark); }
+          lastSyncAt=Date.now(); dataAt=lastSyncAt;
           markLive(true);
           return true;
         };
 
         const load=async function(force){
-          if(loading)return; loading=true;
+          if(!ready)return;                       // start() has not read the saved copy yet
+          // A request for a sync while one is running is not dropped: it runs
+          // once more afterwards, so a change made during a long first
+          // download is still picked up.
+          if(loading){ again=true; return; }
+          loading=true; clearTimeout(firstT);
           try{
             if(force||!cache.length||!watermark)return await fullLoad();
             return await deltaLoad();
-          }finally{ loading=false; }
+          }finally{
+            loading=false;
+            if(again&&!dead){ again=false; load(); }
+          }
         };
-        load();
 
         /* ---------- staying connected ----------
            Two things used to break and never recover: a failed first read left
@@ -3397,6 +3490,7 @@ window.__startApp=boot;
               const i=cache.findIndex(function(r){return r.id===row.id;});
               if(i<0)cache.unshift(row); else cache[i]=row;
             }
+            dataAt=Date.now();
             emit(); writeCache(cache,watermark);
           }catch(e){ clearTimeout(deb); deb=setTimeout(load,400); }
         }
@@ -3412,7 +3506,34 @@ window.__startApp=boot;
               }
             });
         }
-        resubscribe();
+
+        /* Read the saved copy, paint it, then sync exactly once.
+           Build 11 synced on page open AND again when the realtime socket
+           joined a moment later: two deltas and two counts on every reopen.
+           The socket join has to trigger a sync anyway (that closes the gap
+           between the read and the subscription), so with a saved copy that
+           is now the only one. A first-ever visit, with nothing saved, starts
+           downloading immediately. If the socket has not joined within 5 s,
+           sync anyway rather than wait for it. */
+        (async function start(){
+          let seeded=null;
+          try{ seeded=await readCache(); }catch(e){}
+          if(dead)return;
+          if(seeded){
+            cache=seeded.rows;
+            if(seeded.mark)watermark=seeded.mark;
+            emitNow();
+            // tell the app how old this is, so it can say so rather than
+            // presenting days-old figures as current
+            try{ if(window.__setCacheAge)window.__setCacheAge(cacheAt); }catch(e){}
+            // move a build-11 copy into IndexedDB now, not on the next change
+            if(seeded.legacy)writeCache();
+          }
+          ready=true;
+          if(!cache.length) load();
+          else firstT=setTimeout(function(){ if(!lastSyncAt)load(); },5000);
+          resubscribe();
+        })();
 
         /* Safety net only — realtime already pushes every change, so this is
            for the rare case where the socket is up but a message was missed.
@@ -3436,7 +3557,8 @@ window.__startApp=boot;
         return function(){
           dead=true;
           try{
-            clearInterval(poll); clearTimeout(retryT);
+            clearInterval(poll); clearTimeout(retryT); clearTimeout(firstT);
+            if(cacheT){ clearTimeout(cacheT); writeCacheNow(); }   // keep the last changes
             document.removeEventListener('visibilitychange',onVis);
             if(window.removeEventListener)window.removeEventListener('online',onOnline);
             if(ch)sb.removeChannel(ch);

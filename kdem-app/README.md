@@ -1045,3 +1045,52 @@ from the source afterwards. Compare counts and a whole-record fingerprint
 
 Any new SQL file that creates a table must include its own `GRANT` lines, for
 the same reason as `01-table-grants.sql`.
+
+---
+
+## Build 12 — staying inside the free tier as the list grows
+
+Measured in Chrome against the live database (1,126 startups), signed in as an editor.
+
+| | Build 11 | Build 12 |
+|---|---|---|
+| Reopening the tracker | 47,712 bytes | **6,951 bytes** |
+| Idle refresh (tab refocus, 10-minute check) | 1,899 bytes | 1,896 bytes |
+| First visit on a new computer | ~600 KB | ~560 KB |
+| Browser copy of the list | localStorage, capped at 3,000,000 characters | IndexedDB, no cap |
+
+**The browser copy had nearly hit its ceiling.** Build 11 kept the list in
+localStorage, capped at 3,000,000 characters to stay inside its ~5 MB limit. At
+1,126 startups the copy was already 2,592,620 characters. Past about 1,300
+startups it would have stopped being saved, and every page open would have
+become a full ~600 KB download. The copy now lives in IndexedDB, which has no
+such limit; tested at 2,000 startups (4.4 million characters). Browsers that
+still have the build-11 copy use it once and move it across, so nobody
+re-downloads the list. localStorage remains the fallback where IndexedDB is
+unavailable.
+
+**The undo record of the last import (`config/lastImport`, about 41 KB) is no
+longer downloaded on every page open.** It is fetched the first time someone
+opens Import / Update, which is the only page that uses it.
+
+**One sync on reopen, not two.** The tracker used to sync when the page opened
+and again a moment later when the live connection joined. With a saved copy it
+now syncs once, when the connection joins (or after 5 seconds if it does not).
+A sync requested while one is running is no longer dropped; it runs once more
+afterwards, so an edit made during a first download still arrives.
+
+Also: the browser copy is saved at most once every 1.5 seconds instead of once
+per incoming change, so a large import by one person no longer makes everyone
+else's browser rewrite 2.6 MB per row.
+
+Unchanged: delta sync, the HEAD count for deletions, the 10-minute check that
+never runs in a background tab, realtime, and the Live / Offline banner.
+
+### Tests
+
+`npm test` (or `node tests/sync.test.js`) runs the real sync code from
+`index.html` against a fake database: 31 checks covering first load, reopen,
+refocus, the hidden-tab poll, realtime edits, deletions, a sync during a sync,
+the move from the build-11 copy, 2,000 rows, and browsers without IndexedDB.
+Run against build 11, the same suite fails on the cache, the duplicate sync and
+the lastImport checks. `.vercelignore` keeps `tests/` off the website.
