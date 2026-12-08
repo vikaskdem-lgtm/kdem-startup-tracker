@@ -314,7 +314,7 @@ const S = {
   db:null, user:null, dbReady:false, canWrite:false, me:null, meName:'',
   online:true, cacheAt:0, lastErr:'',
   filters:{q:'',cluster:[],skReg:[],appStage:[],priority:[],callStatus:[]},
-  page:1, busy:false, lastImport:null, importBatches:[], _dupGroups:null,
+  page:1, busy:false, lastImport:null, importBatches:[], _dupGroups:null, dashHidden:[],
   sort:{key:'name',dir:1},
   editing:null, detail:null, nameCache:{}
 };
@@ -694,40 +694,46 @@ function viewDashboard(m){
   ];
   const kp=el('div',{class:'kpis'});
   for(const[lab,val,sub,cls]of tiles){
+    if(!dashOn('tile:'+lab))continue;          // hidden by the admin in Settings
     kp.append(el('div',{class:'kpi '+(cls||'')},el('div',{class:'lab'},lab),
       el('div',{class:'val'},String(val)),sub?el('div',{class:'sub'},sub+' of total'):null));
   }
-  m.append(kp);
+  if(kp.childNodes.length)m.append(kp);
 
   const g=el('div',{class:'grid2'});
   // registration status bars
   const regCard=el('div',{class:'card'},el('div',{class:'ch'},el('h3',{},'Startup Karnataka (KITS) Registration')),el('div',{class:'cb'}));
   const rb=regCard.querySelector('.cb');
   [['Registered',k.skYes,'good'],['In Progress',k.skProg,'accent'],['Not Registered',S.startups.filter(r=>r.skReg==='No').length,'warn'],['Not Aware',S.startups.filter(r=>r.skReg==='No - Not Aware').length,'bad']].forEach(([l,v,c])=>rb.append(bar(l,v,k.total,c)));
-  g.append(regCard);
+  if(dashOn('card:registration'))g.append(regCard);
   // incentive pipeline
   const pipe=el('div',{class:'card'},el('div',{class:'ch'},el('h3',{},'Fiscal Incentive Pipeline')),el('div',{class:'cb'}));
   const pb=pipe.querySelector('.cb');
   const stages=['Not Applied','Documents in Preparation','Partially Submitted','Submitted - Awaiting Outcome','Under Department Review','Approved','Benefit Received / Disbursed','Rejected'];
   const mx=Math.max(...stages.map(s=>S.startups.filter(r=>r.appStage===s).length),1);
   stages.forEach(s=>{const v=S.startups.filter(r=>r.appStage===s).length;if(v)pb.append(bar(s,v,mx,s==='Benefit Received / Disbursed'||s==='Approved'?'good':s==='Rejected'?'bad':'primary'));});
-  g.append(pipe);
-  m.append(g);
+  if(dashOn('card:pipeline'))g.append(pipe);
+  if(g.childNodes.length)m.append(g);
 
   // cluster table
+  if(dashOn('card:clusterTable')){
   const cc=el('div',{class:'card',style:'margin-top:14px'},el('div',{class:'ch'},el('h3',{},'Cluster-wise Enablement'),el('span',{class:'note'},'What each KDEM cluster has enabled')));
   const tw=el('div',{class:'tablewrap'});const tb=el('table',{class:'tbl'});
-  tb.append(el('thead',{},el('tr',{},...['KDEM Cluster','Engaged','Founders Met','DPIIT','SK Registered','In Progress','FI Applied','Benefits'].map((h,i)=>el('th',{class:i?'num':''},h)))));
+  // column 2 (Founders Met) can be hidden on its own; every other column stays
+  const keep=[true,dashOn('col:clusterTable.met'),true,true,true,true,true];
+  const pick=function(arr){return arr.filter(function(_,i){return keep[i];});};
+  tb.append(el('thead',{},el('tr',{},...['KDEM Cluster'].concat(pick(['Engaged','Founders Met','DPIIT','SK Registered','In Progress','FI Applied','Benefits'])).map((h,i)=>el('th',{class:i?'num':''},h)))));
   const body=el('tbody');
   const tot=[0,0,0,0,0,0,0];
   CLUSTERS.forEach(cl=>{
     const rs=S.startups.filter(r=>r.cluster===cl);
     const row=[rs.length,rs.filter(r=>r.met==='Yes').length,rs.filter(r=>r.dpiit==='Yes').length,rs.filter(r=>r.skReg==='Yes').length,rs.filter(r=>r.skReg==='In Progress').length,rs.filter(r=>r.fiApplied==='Yes').length,rs.filter(r=>r.appStage==='Benefit Received / Disbursed').length];
     row.forEach((v,i)=>tot[i]+=v);
-    body.append(el('tr',{},el('td',{},cl),...row.map(v=>el('td',{class:'num'},String(v)))));
+    body.append(el('tr',{},el('td',{},cl),...pick(row).map(v=>el('td',{class:'num'},String(v)))));
   });
-  body.append(el('tr',{class:'totalrow'},el('td',{},'TOTAL'),...tot.map(v=>el('td',{class:'num'},String(v)))));
+  body.append(el('tr',{class:'totalrow'},el('td',{},'TOTAL'),...pick(tot).map(v=>el('td',{class:'num'},String(v)))));
   tb.append(body);tw.append(tb);cc.append(tw);m.append(cc);
+  }
 
   // action required
   const overdue=S.startups.filter(r=>r.fuDate && r.fuDate<todayStr());
@@ -739,7 +745,7 @@ function viewDashboard(m){
     miniStat('Pending with KITS',S.startups.filter(r=>r.kitsStatus==='Pending with KITS'||r.kitsStatus==='In Progress at KITS').length,'accent'),
     miniStat('Not aware of incentives',S.startups.filter(r=>r.aware==='No').length,'info'),
     miniStat('Consent to contact',S.startups.filter(r=>r.consent==='Yes').length,'good')));
-  m.append(act);
+  if(dashOn('card:attention'))m.append(act);
   dashExtra(m);
 }
 function countBy(rows,key){const m={};rows.forEach(r=>{const v=(r[key]||'—');m[v]=(m[v]||0)+1;});return Object.entries(m).sort((a,b)=>b[1]-a[1]);}
@@ -752,10 +758,10 @@ function breakdownCard(title,note,pairs,limit){
 }
 function dashExtra(m){
   const g=el('div',{class:'grid2',style:'margin-top:14px'});
-  g.append(breakdownCard('KDEM Calling Progress','Tap All Startups to work the list',
+  if(dashOn('card:calling'))g.append(breakdownCard('KDEM Calling Progress','Tap All Startups to work the list',
     CALL_STATUS.map(cs=>[cs,S.startups.filter(r=>(r.callStatus||'Not Called')===cs).length]).filter(p=>p[1])));
-  g.append(breakdownCard('Source of Contact','Where startups came from',countBy(S.startups,'source')));
-  g.append(breakdownCard('Bengaluru · Beyond Bengaluru · Other','Bengaluru Rural sits in the Tumakuru cluster',
+  if(dashOn('card:source'))g.append(breakdownCard('Source of Contact','Where startups came from',countBy(S.startups,'source')));
+  if(dashOn('card:split'))g.append(breakdownCard('Bengaluru · Beyond Bengaluru · Other','Bengaluru Rural sits in the Tumakuru cluster',
     (function(){
       const sp=bengaluruSplit(S.startups);
       const out=[['Bengaluru',sp.bengaluru],['Beyond Bengaluru',sp.beyond]];
@@ -763,13 +769,72 @@ function dashExtra(m){
       if(sp.unknown)out.push(['District not recorded',sp.unknown]);
       return out;
     })()));
-  g.append(breakdownCard('Beyond Bengaluru Clusters','Startups in each KDEM cluster',
+  if(dashOn('card:beyondClusters'))g.append(breakdownCard('Beyond Bengaluru Clusters','Startups in each KDEM cluster',
     bengaluruSplit(S.startups).clusters.filter(function(p){return p[1];})));
-  m.append(g);
-  m.append(beyondTable());
+  if(g.childNodes.length)m.append(g);
+  if(dashOn('card:districtSummary'))m.append(beyondTable());
   // day-by-day cumulative growth
+  if(dashOn('card:growth')){
   const card=el('div',{class:'card',style:'margin-top:14px'},el('div',{class:'ch'},el('h3',{},'Day-by-Day Growth'),el('span',{class:'note'},'Cumulative startups engaged over time')));
   const cb=el('div',{class:'cb'});cb.append(trendSvg());card.append(cb);m.append(card);
+  }
+}
+/* ---------- DASHBOARD LAYOUT (admin: Settings → Dashboard Items) ----------
+   Which tiles and cards the dashboard shows. Hiding something only changes
+   what is drawn: the numbers are still calculated the same way, the data is
+   untouched, and the Excel export still carries every figure. Stored for
+   everyone in config/dashboard as {hidden:[ids]}; only an admin can change it
+   (enforced by 08-dashboard-admin.sql, not just by hiding the button). */
+const DASH_TILES=['Total Startups Engaged','DPIIT Recognised','Registered on Startup Karnataka','Registration In Progress','Not Yet Registered','Fiscal Incentive Applied','Fiscal Incentive In Progress','Benefits Received / Disbursed','Bengaluru','Beyond Bengaluru','Other Location','Founders Met in Person','Startups Called by KDEM','Still to Call','KITS Verification · In Progress','KITS Reply · Selected','KITS Reply · Rejected'];
+const DASH_ITEMS=[].concat(
+  DASH_TILES.map(function(t){return {id:'tile:'+t,group:'Headline tiles',label:t};}),
+  [
+    {id:'card:registration',      group:'Cards',label:'Startup Karnataka (KITS) Registration'},
+    {id:'card:pipeline',          group:'Cards',label:'Fiscal Incentive Pipeline'},
+    {id:'card:clusterTable',      group:'Cards',label:'Cluster-wise Enablement (table)'},
+    {id:'col:clusterTable.met',   group:'Cards',label:'— “Founders Met” column in that table'},
+    {id:'card:attention',         group:'Cards',label:'Needs Attention'},
+    {id:'card:calling',           group:'Cards',label:'KDEM Calling Progress'},
+    {id:'card:source',            group:'Cards',label:'Source of Contact'},
+    {id:'card:split',             group:'Cards',label:'Bengaluru · Beyond Bengaluru · Other'},
+    {id:'card:beyondClusters',    group:'Cards',label:'Beyond Bengaluru Clusters'},
+    {id:'card:districtSummary',   group:'Cards',label:'District & Cluster Summary'},
+    {id:'card:growth',            group:'Cards',label:'Day-by-Day Growth'}
+  ]);
+function dashOn(id){ return !(Array.isArray(S.dashHidden)&&S.dashHidden.indexOf(id)>=0); }
+async function saveDashHidden(next){
+  if(!S.db||!S.isAdmin){ toast('Only an admin can change the dashboard'); return false; }
+  try{ await S.db.doc('config/dashboard').set({hidden:next}); S.dashHidden=next; return true; }
+  catch(e){ toast('Could not save — '+((e&&e.message)||'try again')); return false; }
+}
+function dashboardItemsCard(){
+  const card=el('div',{class:'card',style:'margin-bottom:14px'});
+  card.append(el('div',{class:'ch'},el('h3',{},'Dashboard Items'),
+    el('span',{class:'note'},'Admin only · applies to everyone’s dashboard')));
+  const cb=el('div',{class:'cb'});
+  cb.append(el('p',{style:'margin:0 0 10px;color:var(--muted);font-size:12.5px'},
+    'Choose what the dashboard shows. Hiding an item only removes it from the screen: no data changes, '+
+    'and the Excel export still includes every figure. Others see the change the next time they open the tracker.'));
+  let group='';
+  DASH_ITEMS.forEach(function(it){
+    if(it.group!==group){ group=it.group; cb.append(el('div',{class:'reshead'},group)); }
+    const on=dashOn(it.id);
+    const row=el('div',{class:'optrow',style:'align-items:center'});
+    row.append(el('span',{style:'flex:1;font-size:13px'},it.label));
+    row.append(el('span',{class:'chip '+(on?'good':'mute')},on?'Shown':'Hidden'));
+    const btn=el('button',{class:'btn sec sm'},on?'Don’t show on dashboard':'Show on dashboard');
+    btn.addEventListener('click',async function(){
+      btn.disabled=true; btn.textContent='Saving…';
+      const cur=Array.isArray(S.dashHidden)?S.dashHidden.slice():[];
+      const next=on?cur.concat([it.id]):cur.filter(function(x){return x!==it.id;});
+      if(await saveDashHidden(next)) toast(on?('Hidden: '+it.label):('Shown: '+it.label));
+      renderMain();
+    });
+    row.append(btn);
+    cb.append(row);
+  });
+  card.append(cb);
+  return card;
 }
 /* Every district, with the Bengaluru / Beyond Bengaluru totals spelled out.
    Spelling and case variants are merged first, so "Bangalore", "BENGALURU"
@@ -1288,6 +1353,7 @@ function cleanupCard(){
 function viewSettings(m){
   m.append(el('div',{class:'page-h'},el('div',{},el('h1',{},'Settings & Data'),el('p',{},'Clean up existing records, and manage the options your team picks from. Changes apply everywhere and are shared with all users.'))));
   if(!S.canWrite)m.append(el('div',{class:'banner warn'},'You have view-only access — ask the admin for Editor access to change dropdowns.'));
+  if(S.isAdmin)m.append(dashboardItemsCard());   // admin only
   m.append(cleanupCard());
   m.append(el('div',{class:'page-h',style:'margin-top:4px'},el('div',{},el('h2',{style:'margin:0;font-size:16px'},'Manage Dropdowns'))));
   const grid=el('div',{class:'grid2'});
@@ -1973,6 +2039,9 @@ async function loadConfig(){
     if(ib.exists){const d=ib.data()||{};if(Array.isArray(d.list))S.importBatches=d.list;}
   }catch(e){}
   // config/lastImport is NOT read here any more: see loadLastImport().
+  try{const dl=await S.db.doc('config/dashboard').get();
+    if(dl.exists){const d=dl.data()||{};if(Array.isArray(d.hidden))S.dashHidden=d.hidden;}
+  }catch(e){}
   try{const cs=await S.db.doc('config/customFields').get();
     if(cs.exists){const d=cs.data()||{};if(Array.isArray(d.fields))CUSTOM_FIELDS=d.fields;}
   }catch(e){}

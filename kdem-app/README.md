@@ -1013,6 +1013,7 @@ in exactly this order:
 | 5 | `supabase/05-harden.sql` | Points the policies at `private.is_editor()`, drops `public.is_editor()` |
 | 6 | `supabase/07-admin-delete.sql` | Delete is admin-only |
 | 7 | `supabase/01-table-grants.sql` | Table privileges for `anon`, `authenticated`, `service_role`. Newer projects do not grant these by default; without them every request fails with "permission denied" |
+| 8 | `supabase/08-dashboard-admin.sql` | Only an admin may change which items the dashboard shows |
 
 **Never run** `seed.sql` or `02-call-status.sql` on a database that holds real
 data. `02-call-status.sql` rewrites the call status of every row.
@@ -1094,3 +1095,26 @@ refocus, the hidden-tab poll, realtime edits, deletions, a sync during a sync,
 the move from the build-11 copy, 2,000 rows, and browsers without IndexedDB.
 Run against build 11, the same suite fails on the cache, the duplicate sync and
 the lastImport checks. `.vercelignore` keeps `tests/` off the website.
+
+---
+
+## Build 13 — choose what the dashboard shows
+
+**Settings & Data → Dashboard Items** (admin only) lists every dashboard tile
+and card: the 17 headline tiles, the 10 cards, and the "Founders Met" column
+of the Cluster-wise Enablement table. Each has **Don't show on dashboard** /
+**Show on dashboard**. The choice applies to everyone's dashboard; others see
+it the next time they open the tracker.
+
+Hiding only changes what is drawn. No startup data changes, the figures are
+calculated exactly as before, and the **Excel export still contains every
+figure**, so the KITS report is unaffected.
+
+The setting is stored in `config/dashboard`. Editors and viewers do not see the
+card, and `supabase/08-dashboard-admin.sql` makes the database refuse a change
+to that row from anyone but an admin (tested: an editor's insert is refused and
+an editor's update changes 0 rows; editors can still save dropdowns and the
+other settings as before).
+
+Set on 8 December: "Founders Met in Person" tile and the "Founders Met"
+column are hidden.

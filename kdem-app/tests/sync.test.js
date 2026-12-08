@@ -262,6 +262,19 @@ const count = (arr, k) => arr.filter(x => x === k).length;
   check('no 3-minute full reload anywhere', !/setInterval\(\s*load\s*,\s*180000/.test(html) && !/180000/.test(SHIM));
   check('poll skips hidden tabs', /visibilityState==='visible'\)load\(\);\s*\},600000\)/.test(SHIM));
 
+  console.log('11. dashboard switches (build 13)');
+  const tilesSrc = (APP.match(/const tiles=\[([\s\S]*?)\n  \];/) || ['', ''])[1];
+  const tileLabels = [...tilesSrc.matchAll(/\['([^']+)',k\./g)].map(m => m[1]);
+  const listSrc = (APP.match(/const DASH_TILES=\[([^\]]*)\]/) || ['', ''])[1];
+  const listLabels = [...listSrc.matchAll(/'([^']+)'/g)].map(m => m[1]);
+  check('all 17 dashboard tiles have a switch, same names', tileLabels.length === 17 && JSON.stringify(tileLabels) === JSON.stringify(listLabels),
+        'tiles=' + tileLabels.length + ' switches=' + listLabels.length);
+  const ids = [...APP.matchAll(/dashOn\('([^']+)'\)/g)].map(m => m[1]).filter(x => x !== "tile:'+lab");
+  const declared = [...APP.matchAll(/\{id:'((?:card|col):[^']+)'/g)].map(m => m[1]);
+  check('every card switch is used by the dashboard', declared.length === 11 && declared.every(d => ids.indexOf(d) >= 0), declared.filter(d => ids.indexOf(d) < 0).join(','));
+  check('Dashboard Items card is admin-only', /if\(S\.isAdmin\)m\.append\(dashboardItemsCard\(\)\)/.test(APP));
+  check('saving refuses non-admins', /function saveDashHidden\(next\)\{\s*if\(!S\.db\|\|!S\.isAdmin\)/.test(APP));
+
   console.log('\n' + passes + ' passed, ' + failures + ' failed');
   process.exit(failures ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });
